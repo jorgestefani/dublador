@@ -20,8 +20,9 @@ jobs:
       - name: Tem vídeo na fila?
         id: fila
         run: |
-          echo "Tamanho da DUB_CHAVE: ${#DUB_CHAVE}"
-          curl -sL --max-time 30 "$DUB_REMOTO?fila=1&quem=nuvem&chave=$DUB_CHAVE" > fila.json || true
+          K=$(printf %s "$DUB_CHAVE" | tr -d '[:space:]')
+          echo "Tamanho da DUB_CHAVE: ${#K}"
+          curl -sL --max-time 30 "$DUB_REMOTO?fila=1&quem=nuvem&chave=$K" > fila.json || true
           echo "Resposta: $(head -c 200 fila.json)"
           n=$(python3 -c "import json;d=json.load(open('fila.json'));print(sum(1 for j in d.get('pedidos',[]) if not j.get('nuvemFalhou')))" || echo 0)
           echo "Vídeos na fila: $n"
