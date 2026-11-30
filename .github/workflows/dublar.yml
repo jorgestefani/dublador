@@ -1,8 +1,6 @@
 name: Dublar
 on:
-  schedule:
-    - cron: "*/5 * * * *"
-  workflow_dispatch:
+  workflow_dispatch:   # chamado na hora pelo botão do Dublador (Apps Script)
 concurrency:
   group: dublar
   cancel-in-progress: false
