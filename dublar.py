@@ -36,22 +36,33 @@ def duracao(f):
     return float(rodar([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)]).strip())
 
 
-def baixar(link, pasta, prog):
-    prog(5, "Baixando o vídeo…")
+BLOQUEIO = re.compile(r"not a bot|Sign in to confirm|HTTP Error 429|Too Many Requests|blocked|IP address", re.I)
+
+
+def _ytdlp(args):
     try:
-        info = json.loads(rodar([PY, "-m", "yt_dlp", "--no-warnings", "-J", "--no-playlist", link]))
+        return rodar([PY, "-m", "yt_dlp", "--no-warnings", "--no-playlist"] + args)
     except RuntimeError as e:
-        if re.search(r"not a bot|Sign in to confirm|HTTP Error 429|blocked|IP address", str(e), re.I):
+        if BLOQUEIO.search(str(e)):
             raise Bloqueado(str(e))
         raise
+
+
+def so_baixar(link, pasta, prog):
+    """Só baixa o vídeo (usado pela TV box: sem converter, sem transcrever)."""
+    prog(5, "Baixando o vídeo…")
+    info = json.loads(_ytdlp(["-J", link]))
     titulo = info.get("title") or info.get("id") or "video"
     idioma = (info.get("language") or "").split("-")[0].lower() or None
     saida = str(pasta / "original.%(ext)s")
     fmt = ("bv*[vcodec^=avc1][height<=720]+ba/b[vcodec^=avc1][height<=720]/"
            "bv*[vcodec^=h264][height<=720]+ba/b[vcodec^=h264]/bv*[height<=720]+ba/b")
-    rodar([PY, "-m", "yt_dlp", "--no-warnings", "--no-playlist", "-f", fmt, "--merge-output-format", "mp4",
-           "-o", saida, link])
+    _ytdlp(["-f", fmt, "--merge-output-format", "mp4", "-o", saida, link])
     arq = next(pasta.glob("original.*"))
+    return arq, titulo, idioma
+
+
+def garantir_h264(arq, pasta, prog):
     vc = rodar([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
                 "-of", "csv=p=0", str(arq)]).strip()
     if vc not in ("h264", "hevc"):                        # AV1/VP9 não abrem no QuickTime do Monterey
@@ -61,7 +72,12 @@ def baixar(link, pasta, prog):
                "-crf", "24", "-c:a", "aac", str(novo)])
         arq.unlink()
         arq = novo
-    return arq, titulo, idioma
+    return arq
+
+
+def baixar(link, pasta, prog):
+    arq, titulo, idioma = so_baixar(link, pasta, prog)
+    return garantir_h264(arq, pasta, prog), titulo, idioma
 
 
 def transcrever(video, pasta, prog, idioma=None):
@@ -177,10 +193,16 @@ def nome_arquivo(titulo):
     return f"{t} - dublado PT.mp4"
 
 
-def dublar(link, pasta_saida, prog=lambda p, m: print(f"[{p:.0f}%] {m}", flush=True)):
+def dublar(link, pasta_saida, prog=lambda p, m: print(f"[{p:.0f}%] {m}", flush=True), original=None, titulo=None):
+    """original: vídeo já baixado (pela TV box); aí não acessa o YouTube."""
     tmp = Path(tempfile.mkdtemp(prefix="dub_", dir=TMP_BASE))
     try:
-        video, titulo, dica = baixar(link, tmp, prog)
+        if original:
+            prog(10, "Usando o vídeo que a TV box baixou…")
+            video, dica = garantir_h264(Path(original), tmp, prog), None
+            titulo = titulo or "video"
+        else:
+            video, titulo, dica = baixar(link, tmp, prog)
         segs, idioma = transcrever(video, tmp, prog, dica)
         if not segs:
             raise RuntimeError("não encontrei fala no vídeo")
