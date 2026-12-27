@@ -6,12 +6,13 @@ TV box (DUB_TVBOX=1): roda sem parar; só BAIXA os vídeos com nuvemFalhou pela 
 sobe o original para o Drive (pasta "Originais (temporário)"), apaga da TV box e chama a nuvem de novo,
 que dubla a partir do Drive e depois joga o original na lixeira.
 
-Mac (LaunchAgent com.jorgestefani.dublador): roda sem parar; é a RESERVA — só pega vídeos que a
-nuvem não conseguiu (YouTube bloqueou) ou que estão parados na fila há mais de MAC_ESPERA_MIN.
+Mac (LaunchAgent com.jorgestefani.dublador): é o PRIMEIRO (desde 27/12/2026). Avisa a TV box por ssh
+que está ligado e ela o chama a cada pedido; se ele estiver desligado, a TV box assume.
+Reserva, se a TV box estiver fora: observa o GitHub e pega o que a nuvem não conseguiu.
 Nuvem (GitHub Actions, DUB_NUVEM=1): `vigia.py --uma-vez` dubla o que houver na fila e sai.
 O vídeo pronto sobe direto para o Google Drive e não fica no computador.
 """
-import json, os, shutil, subprocess, sys, tempfile, time, traceback, urllib.parse, urllib.request
+import json, os, shutil, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -31,7 +32,16 @@ def ler(env, arq):
 REMOTO = ler("DUB_REMOTO", ".remoto")
 CHAVE = ler("DUB_CHAVE", ".chave")
 FEITAS = HERE / "feitas.txt"
-MAC_ESPERA_MIN = 20
+MAC_ESPERA_MIN = 6
+RUNS = "https://api.github.com/repos/jorgestefani/dublador/actions/runs?per_page=5"
+CONFERIR_S = 3600                       # garantia: confere a fila 1 vez por hora
+INTERVALO_PROGRESSO = 2.5 if NUVEM else 10   # menos chamadas ao Apps Script
+TVBOX_HOSTS = ["192.168.1.30", "100.87.98.102"]   # em casa; pelo Tailscale
+chamados, acorda, ocupado = set(), threading.Event(), threading.Event()
+
+
+class Abandonado(Exception):
+    """A TV box assumiu o pedido enquanto o Mac dormia."""
 
 
 def log(*a):
@@ -55,6 +65,16 @@ def post(corpo):
         return json.loads(out or "{}")
     except Exception:
         return {"ok": False, "erro": out[:200]}
+
+
+def traduzir_apps(textos, idioma):
+    pt = []
+    for i in range(0, len(textos), 40):
+        r = post({"acao": "traduzir", "textos": textos[i:i + 40], "de_idioma": idioma or ""})
+        pt += r.get("textos") or []
+    if len(pt) != len(textos):
+        raise RuntimeError("tradução do Apps Script veio incompleta")
+    return pt
 
 
 def telegram(texto):
@@ -156,6 +176,10 @@ def quero(j, agora_ms):
         return bool(j.get("nuvemFalhou"))
     if FEITAS.exists() and j["id"] in FEITAS.read_text().split():
         return False
+    if j["id"] in chamados:
+        return True
+    if "TV box baixou" in j.get("msg", ""):
+        return False                    # a nuvem já vai dublar
     parado_min = (agora_ms - j.get("criado", agora_ms)) / 60000
     return bool(j.get("nuvemFalhou")) or parado_min >= MAC_ESPERA_MIN
 
@@ -197,20 +221,41 @@ def executar(j):
     if TVBOX:
         return executar_tvbox(j)
     import dublar
+    dublar.traduzir_reserva = traduzir_apps
     jid = j["id"]
     if not post({"acao": "pegar", "id": jid, "quem": QUEM}).get("ok"):
         return log("outro já pegou", jid)
     ultimo = [0.0]
     icone = "☁️ " if NUVEM else "💻 "
+    envio, outro = [None], threading.Event()
+
+    def avisar(corpo):
+        r = post(corpo)
+        if r.get("erro") == "outro":
+            outro.set()
+        elif not r.get("ok"):
+            log("progresso recusado:", r)
 
     def prog(pct, msg, estado="rodando", **extra):
-        if not extra and estado == "rodando" and time.time() - ultimo[0] < 2.5:
+        if outro.is_set():
+            raise Abandonado(jid)
+        simples = not extra and estado == "rodando"
+        if simples and envio[0] and envio[0].is_alive():
+            return
+        if simples and time.time() - ultimo[0] < INTERVALO_PROGRESSO:
             return
         ultimo[0] = time.time()
-        r = post(dict({"id": jid, "pct": round(pct), "msg": icone + msg, "estado": estado}, **extra))
-        if not r.get("ok"):
-            log("progresso recusado:", r)
         log(f"[{pct:.0f}%] {msg}")
+        corpo = dict({"id": jid, "pct": round(pct), "msg": icone + msg, "estado": estado, "de": QUEM}, **extra)
+        if envio[0]:
+            envio[0].join()                          # mantém a ordem dos avisos
+        if simples:                                  # não para a dublagem para esperar o Google
+            envio[0] = threading.Thread(target=avisar, args=(corpo,), daemon=True)
+            envio[0].start()
+            return
+        avisar(corpo)
+        if outro.is_set():
+            raise Abandonado(jid)
 
     if not NUVEM:
         with open(FEITAS, "a") as f:
@@ -232,11 +277,15 @@ def executar(j):
         prog(100, "Pronto! Está no Google Drive.", "pronto", titulo=titulo, arquivo=fid, tamanho=round(mb, 1))
         telegram(f"🎙️ Dublagem pronta: {titulo}\n\n▶ Assistir: https://drive.google.com/file/d/{fid}/view\n\n"
                  "Manter ou apagar? Responda na página do Dublador.")
+    except Abandonado:
+        log("a TV box já assumiu este pedido; parei:", jid)
     except dublar.Bloqueado:
         log(traceback.format_exc()[-600:])
         if NUVEM:
             post({"id": jid, "estado": "pedido", "pct": 0, "nuvemFalhou": True, "quem": "",
                   "msg": "☁️ O YouTube bloqueou a nuvem. 🏠 A TV box vai baixar o vídeo…"})
+        elif jid in chamados:                        # a TV box assume em menos de 1 min
+            prog(5, "O site recusou o download no Mac. 🏠 A TV box vai tentar…", "pedido", quem="")
         else:
             prog(100, "O site recusou o download (bloqueio). Tente de novo mais tarde.", "erro")
     except Exception as e:
@@ -270,13 +319,77 @@ def main():
         while rodada():          # na nuvem: repete enquanto aparecerem pedidos novos
             pass
         return
-    log("vigia do dublador começou:", "TV box (só baixa)" if TVBOX else "Mac (reserva da nuvem)")
+    log("vigia do dublador começou:", "TV box (só baixa)" if TVBOX else "Mac (primeiro da fila)")
+    if TVBOX:
+        while True:
+            try:
+                rodada()
+            except Exception as e:
+                log("erro no vigia:", type(e).__name__, str(e)[:200])
+            time.sleep(8)
+    threading.Thread(target=ligar_tvbox, daemon=True).start()
+    vistas, proxima = set(), 0          # proxima = 0: confere a fila uma vez ao ligar
     while True:
+        chamado = acorda.wait(90)       # o GitHub sem senha aceita 60 consultas por hora
+        acorda.clear()
+        ocupado.set()
         try:
-            rodada()
+            novas = set() if chamado else nuvem_terminou() - vistas
+            if chamado or novas or time.time() >= proxima:
+                proxima = time.time() + CONFERIR_S
+                vistas |= novas
+                rodada()
         except Exception as e:
             log("erro no vigia:", type(e).__name__, str(e)[:200])
-        time.sleep(8)
+        finally:
+            ocupado.clear()
+
+
+def ligar_tvbox():
+    """Sinal de vida do Mac para a TV box a cada 5 s; a resposta traz os pedidos para dublar."""
+    n, avisou = 0, None
+    while True:
+        host = TVBOX_HOSTS[n % len(TVBOX_HOSTS)]
+        p = None
+        try:
+            p = subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5",
+                                  "-o", "ServerAliveCountMax=3", "root@" + host, "python3 -u /opt/dublador/app/escuta_mac.py"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            while True:
+                p.stdin.write("ocupado\n" if ocupado.is_set() else "livre\n")
+                p.stdin.flush()
+                r = p.stdout.readline()
+                if not r:
+                    break
+                if avisou != host:
+                    log("ligado à TV box por", host)
+                    avisou = host
+                ids = [i for i in r.split() if i != "-"]
+                if ids:
+                    log("a TV box chamou para", *ids)
+                    chamados.update(ids)
+                    acorda.set()
+                time.sleep(5)
+        except Exception as e:
+            log("ligação com a TV box:", type(e).__name__)
+        finally:
+            if p:
+                p.kill()
+                p.wait()
+        if avisou:
+            log("sem ligação com a TV box; tentando de novo")
+            avisou = None
+        n += 1
+        time.sleep(10)
+
+
+def nuvem_terminou():
+    """Execuções já encerradas na nuvem (repositório público, não usa o Google)."""
+    try:
+        r = json.loads(curl([RUNS], tempo=30) or "{}")
+        return {x["id"] for x in r.get("workflow_runs", []) if x.get("status") == "completed"}
+    except Exception:
+        return set()
 
 
 if __name__ == "__main__":
